@@ -1,0 +1,26 @@
+{
+  "name": "world-of-pho-bot",
+  "version": "0.1.0",
+  "description": "Discord bot for The World of Pho",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "deploy-commands": "tsx src/deploy-commands.ts",
+    "gen:types": "supabase gen types typescript --remote > src/types/supabase.ts.tmp && mv src/types/supabase.ts.tmp src/types/supabase.ts"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "discord.js": "^14.18.0",
+    "dotenv": "^16.4.7",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}
