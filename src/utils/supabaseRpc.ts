@@ -1,5 +1,7 @@
-import { supabase } from '../clients/supabase.js';
+import { pool } from '../clients/db.js';
 import { logger } from './logger.js';
+
+const IDENTIFIER_REGEX = /^[a-z_][a-z0-9_]*$/;
 
 export class SupabaseRpcError extends Error {
   public readonly fnName: string;
@@ -19,17 +21,33 @@ export async function callRpc<TResult = unknown>(
   fnName: string,
   params?: Record<string, unknown>,
 ): Promise<TResult> {
-  const { data, error } = await supabase.rpc(fnName as never, params as never);
-
-  if (error) {
-    logger.error(`Supabase RPC "${fnName}" failed`, {
-      code: error.code,
-      message: error.message,
-      details: error.details,
-      hint: error.hint,
-    });
-    throw new SupabaseRpcError(fnName, error.message, error.code, error.details);
+  if (!IDENTIFIER_REGEX.test(fnName)) {
+    throw new SupabaseRpcError(fnName, `Invalid RPC function name: "${fnName}"`);
   }
 
-  return data as TResult;
+  const entries = Object.entries(params ?? {});
+  for (const [key] of entries) {
+    if (!IDENTIFIER_REGEX.test(key)) {
+      throw new SupabaseRpcError(fnName, `Invalid RPC parameter name: "${key}"`);
+    }
+  }
+
+  const argsSql = entries.map(([key], idx) => `${key} := $${idx + 1}`).join(', ');
+  const values = entries.map(([, val]) => val);
+  const queryText = `SELECT public.${fnName}(${argsSql}) AS result`;
+
+  try {
+    const res = await pool.query<{ result: TResult }>(queryText, values);
+    return (res.rows[0]?.result ?? null) as TResult;
+  } catch (err) {
+    const pgErr = err as { code?: string; message?: string; detail?: string; hint?: string };
+    const message = pgErr?.message ?? String(err);
+    logger.error(`PostgreSQL RPC "${fnName}" failed`, {
+      code: pgErr?.code,
+      message,
+      details: pgErr?.detail,
+      hint: pgErr?.hint,
+    });
+    throw new SupabaseRpcError(fnName, message, pgErr?.code, pgErr?.detail);
+  }
 }

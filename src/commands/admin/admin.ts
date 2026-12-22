@@ -6,7 +6,7 @@ import {
   type ChatInputCommandInteraction,
   type GuildMemberRoleManager,
 } from 'discord.js';
-import { supabase } from '../../clients/supabase.js';
+import { pool } from '../../clients/db.js';
 import { config } from '../../config.js';
 import type { Command } from '../../types/command.js';
 import { PHO_COLORS, createPhoEmbed } from '../../utils/embeds.js';
@@ -84,52 +84,95 @@ async function handleLookup(interaction: ChatInputCommandInteraction): Promise<v
   const discordMatch = DISCORD_ID_REGEX.exec(target);
   const discordUserId = discordMatch?.[1] ?? discordMatch?.[2];
   if (discordUserId) {
-    const { data: linkData } = await supabase
-      .from('discord_links')
-      .select('account_id, discord_user_id, notifications_enabled, linked_at')
-      .eq('discord_user_id', discordUserId)
-      .maybeSingle();
+    const linkRes = await pool.query<{
+      account_id: string;
+      discord_user_id: string;
+      notifications_enabled: boolean;
+      linked_at: string;
+    }>(
+      `SELECT account_id, discord_user_id, notifications_enabled, linked_at
+       FROM discord_links
+       WHERE discord_user_id = $1
+       LIMIT 1`,
+      [discordUserId],
+    );
+    const linkData = linkRes.rows[0];
 
     if (linkData) {
       link = linkData;
-      const { data: accountData } = await supabase
-        .from('accounts')
-        .select('id, username, token_balance, created_at')
-        .eq('id', linkData.account_id)
-        .maybeSingle();
-      account = accountData;
+      const accountRes = await pool.query<{
+        id: string;
+        username: string;
+        token_balance: number;
+        created_at: string;
+      }>(
+        `SELECT id, username, token_balance, created_at
+         FROM accounts
+         WHERE id = $1
+         LIMIT 1`,
+        [linkData.account_id],
+      );
+      account = accountRes.rows[0] ?? null;
     }
   } else if (UUID_REGEX.test(target)) {
-    const { data: accountData } = await supabase
-      .from('accounts')
-      .select('id, username, token_balance, created_at')
-      .eq('id', target)
-      .maybeSingle();
+    const accountRes = await pool.query<{
+      id: string;
+      username: string;
+      token_balance: number;
+      created_at: string;
+    }>(
+      `SELECT id, username, token_balance, created_at
+       FROM accounts
+       WHERE id = $1
+       LIMIT 1`,
+      [target],
+    );
+    const accountData = accountRes.rows[0];
 
     if (accountData) {
       account = accountData;
-      const { data: linkData } = await supabase
-        .from('discord_links')
-        .select('discord_user_id, notifications_enabled, linked_at')
-        .eq('account_id', accountData.id)
-        .maybeSingle();
-      link = linkData;
+      const linkRes = await pool.query<{
+        discord_user_id: string;
+        notifications_enabled: boolean;
+        linked_at: string;
+      }>(
+        `SELECT discord_user_id, notifications_enabled, linked_at
+         FROM discord_links
+         WHERE account_id = $1
+         LIMIT 1`,
+        [accountData.id],
+      );
+      link = linkRes.rows[0] ?? null;
     }
   } else {
-    const { data: accountData } = await supabase
-      .from('accounts')
-      .select('id, username, token_balance, created_at')
-      .ilike('username', target)
-      .maybeSingle();
+    const accountRes = await pool.query<{
+      id: string;
+      username: string;
+      token_balance: number;
+      created_at: string;
+    }>(
+      `SELECT id, username, token_balance, created_at
+       FROM accounts
+       WHERE username ILIKE $1
+       LIMIT 1`,
+      [target],
+    );
+    const accountData = accountRes.rows[0];
 
     if (accountData) {
       account = accountData;
-      const { data: linkData } = await supabase
-        .from('discord_links')
-        .select('discord_user_id, notifications_enabled, linked_at')
-        .eq('account_id', accountData.id)
-        .maybeSingle();
-      link = linkData;
+      const linkRes = await pool.query<{
+        discord_user_id: string;
+        notifications_enabled: boolean;
+        linked_at: string;
+      }>(
+        `SELECT discord_user_id, notifications_enabled, linked_at
+         FROM discord_links
+         WHERE account_id = $1
+         LIMIT 1`,
+        [accountData.id],
+      );
+      link = linkRes.rows[0] ?? null;
     }
   }
 

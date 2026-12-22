@@ -1,12 +1,10 @@
-import 'dotenv/config';
 import { z } from 'zod';
 
 const envSchema = z.object({
   DISCORD_TOKEN: z.string().min(1, 'DISCORD_TOKEN is required'),
   DISCORD_CLIENT_ID: z.string().min(1, 'DISCORD_CLIENT_ID is required'),
   DISCORD_GUILD_ID: z.string().min(1).optional(),
-  SUPABASE_URL: z.string().url('SUPABASE_URL must be a valid URL'),
-  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1, 'SUPABASE_SERVICE_ROLE_KEY is required'),
+  DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   GITHUB_REPO: z
     .string()
     .regex(/^[^/]+\/[^/]+$/, 'GITHUB_REPO must be in "owner/repo" format')

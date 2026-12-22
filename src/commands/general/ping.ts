@@ -1,20 +1,14 @@
 import { SlashCommandBuilder } from 'discord.js';
-import { config } from '../../config.js';
+import { pool } from '../../clients/db.js';
 import type { Command } from '../../types/command.js';
 import { createPhoEmbed } from '../../utils/embeds.js';
 
-async function checkSupabaseHealth(): Promise<{ ok: boolean; latencyMs: number }> {
+async function checkDatabaseHealth(): Promise<{ ok: boolean; latencyMs: number }> {
   const startedAt = Date.now();
   try {
-    const response = await fetch(`${config.SUPABASE_URL}/rest/v1/`, {
-      method: 'HEAD',
-      headers: {
-        apikey: config.SUPABASE_SERVICE_ROLE_KEY,
-      },
-      signal: AbortSignal.timeout(5000),
-    });
+    await pool.query('SELECT 1');
     return {
-      ok: response.ok,
+      ok: true,
       latencyMs: Date.now() - startedAt,
     };
   } catch {
@@ -34,7 +28,7 @@ export const command: Command = {
     const sentAt = Date.now();
     await interaction.deferReply();
 
-    const backend = await checkSupabaseHealth();
+    const backend = await checkDatabaseHealth();
     const roundtripMs = Date.now() - sentAt;
     const wsPing = interaction.client.ws.ping;
 
@@ -45,7 +39,7 @@ export const command: Command = {
         inline: true,
       },
       {
-        name: 'Backend (Supabase)',
+        name: 'Database (PostgreSQL)',
         value: backend.ok
           ? `**Status:** Online\n**Latency:** ${backend.latencyMs}ms`
           : `**Status:** Unreachable\n**Latency:** ${backend.latencyMs}ms`,

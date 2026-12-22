@@ -1,6 +1,6 @@
-import type { RealtimeChannel, RealtimePostgresChangesPayload } from '@supabase/supabase-js';
+import { Client as PgClient } from 'pg';
+import { pool } from '../clients/db.js';
 import type { PhoClient } from '../clients/discord.js';
-import { supabase } from '../clients/supabase.js';
 import { config } from '../config.js';
 import { PHO_COLORS, createPhoEmbed } from '../utils/embeds.js';
 import { logger } from '../utils/logger.js';
@@ -8,6 +8,7 @@ import { logger } from '../utils/logger.js';
 interface MarketplaceListingRow {
   id?: string;
   seller_account_id?: string;
+  seller_id?: string;
   item_name?: string;
   price?: number;
   status?: string;
@@ -26,21 +27,23 @@ const RECONNECT_DELAY_MS = 5_000;
 
 async function handleMarketplaceSale(
   client: PhoClient,
-  payload: RealtimePostgresChangesPayload<MarketplaceListingRow>,
+  row: MarketplaceListingRow,
 ): Promise<void> {
-  const row = payload.new as MarketplaceListingRow;
-  const oldRow = payload.old as MarketplaceListingRow;
+  const sellerAccountId = row.seller_account_id ?? row.seller_id;
+  if (row.status && row.status !== 'sold') return;
+  if (!sellerAccountId) return;
 
-  if (row.status !== 'sold' || oldRow.status === 'sold') return;
-  if (!row.seller_account_id) return;
-
-  const { data: link, error } = await supabase
-    .from('discord_links')
-    .select('discord_user_id, notifications_enabled')
-    .eq('account_id', row.seller_account_id)
-    .maybeSingle();
-
-  if (error) {
+  let link: { discord_user_id: string; notifications_enabled: boolean } | undefined;
+  try {
+    const res = await pool.query<{ discord_user_id: string; notifications_enabled: boolean }>(
+      `SELECT discord_user_id, notifications_enabled
+       FROM discord_links
+       WHERE account_id = $1
+       LIMIT 1`,
+      [sellerAccountId],
+    );
+    link = res.rows[0];
+  } catch (error) {
     logger.error('Failed to look up seller discord_links:', error);
     return;
   }
@@ -66,23 +69,26 @@ async function handleMarketplaceSale(
 
 async function handleGuildEvent(
   client: PhoClient,
-  payload: RealtimePostgresChangesPayload<GuildEventRow>,
+  row: GuildEventRow,
 ): Promise<void> {
-  const row = payload.new as GuildEventRow;
   const gameGuildId = row.guild_id ?? 'default';
-  logger.info(`Received guild_events INSERT for guild_id=${gameGuildId} (${row.title ?? 'untitled'})`);
+  logger.info(`Received guild_events notification for guild_id=${gameGuildId} (${row.title ?? 'untitled'})`);
 
-  const { data: channels, error } = await supabase
-    .from('discord_guild_channels')
-    .select('discord_channel_id')
-    .in('game_guild_id', [gameGuildId, 'default']);
-
-  if (error) {
+  let channels: { discord_channel_id: string }[] = [];
+  try {
+    const res = await pool.query<{ discord_channel_id: string }>(
+      `SELECT discord_channel_id
+       FROM discord_guild_channels
+       WHERE game_guild_id = ANY($1::text[])`,
+      [[gameGuildId, 'default']],
+    );
+    channels = res.rows;
+  } catch (error) {
     logger.error('Failed to look up discord_guild_channels:', error);
   }
 
   const targetChannelIds = new Set<string>(
-    (channels ?? []).map((c) => c.discord_channel_id),
+    channels.map((c) => c.discord_channel_id),
   );
   if (targetChannelIds.size === 0 && config.ANNOUNCEMENTS_CHANNEL_ID) {
     targetChannelIds.add(config.ANNOUNCEMENTS_CHANNEL_ID);
@@ -107,71 +113,85 @@ async function handleGuildEvent(
 }
 
 export function startSupabaseRealtime(client: PhoClient): () => Promise<void> {
-  let marketplaceChannel: RealtimeChannel | null = null;
-  let guildEventsChannel: RealtimeChannel | null = null;
+  let listenerClient: PgClient | null = null;
   let reconnectTimer: NodeJS.Timeout | null = null;
   let stopped = false;
 
-  const subscribe = (): void => {
-    if (stopped) return;
-
-    guildEventsChannel = supabase
-      .channel('guild-events-realtime')
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'guild_events' },
-        (payload) => {
-          void handleGuildEvent(client, payload as RealtimePostgresChangesPayload<GuildEventRow>);
-        },
-      )
-      .subscribe((status, err) => {
-        if (status === 'SUBSCRIBED') {
-          logger.info('Supabase Realtime (guild_events) subscribed.');
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          logger.error(`Supabase Realtime (guild_events) ${status}:`, err ?? 'unknown error');
-          scheduleReconnect();
-        } else if (status === 'CLOSED' && !stopped) {
-          logger.warn('Supabase Realtime (guild_events) channel closed unexpectedly.');
-          scheduleReconnect();
-        }
-      });
-
-    marketplaceChannel = supabase
-      .channel('marketplace-realtime')
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'marketplace_listings' },
-        (payload) => {
-          void handleMarketplaceSale(client, payload as RealtimePostgresChangesPayload<MarketplaceListingRow>);
-        },
-      )
-      .subscribe((status, err) => {
-        if (status === 'SUBSCRIBED') {
-          logger.info('Supabase Realtime (marketplace_listings) subscribed.');
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          logger.warn(`Supabase Realtime (marketplace_listings) ${status}:`, err ?? 'unknown error');
-        }
-      });
+  const disconnect = async (): Promise<void> => {
+    if (!listenerClient) return;
+    const old = listenerClient;
+    listenerClient = null;
+    old.removeAllListeners();
+    try {
+      await old.end();
+    } catch {
+      // Ignore errors while closing a potentially dead connection
+    }
   };
 
   const scheduleReconnect = (): void => {
     if (stopped || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      if (guildEventsChannel) {
-        void supabase.removeChannel(guildEventsChannel);
-        guildEventsChannel = null;
-      }
-      if (marketplaceChannel) {
-        void supabase.removeChannel(marketplaceChannel);
-        marketplaceChannel = null;
-      }
-      logger.info('Reconnecting to Supabase Realtime...');
-      subscribe();
+      void disconnect().then(() => {
+        if (!stopped) {
+          logger.info('Reconnecting to PostgreSQL LISTEN channels...');
+          void connect();
+        }
+      });
     }, RECONNECT_DELAY_MS);
   };
 
-  subscribe();
+  const connect = async (): Promise<void> => {
+    if (stopped) return;
+
+    const pgClient = new PgClient({
+      connectionString: config.DATABASE_URL,
+    });
+    listenerClient = pgClient;
+
+    pgClient.on('notification', (msg) => {
+      if (!msg.payload) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(msg.payload);
+      } catch (err) {
+        logger.warn(`Invalid JSON payload on channel ${msg.channel}:`, err);
+        return;
+      }
+
+      if (msg.channel === 'guild_events_channel') {
+        void handleGuildEvent(client, parsed as GuildEventRow);
+      } else if (msg.channel === 'marketplace_sales_channel') {
+        void handleMarketplaceSale(client, parsed as MarketplaceListingRow);
+      }
+    });
+
+    pgClient.on('error', (err) => {
+      logger.error('PostgreSQL LISTEN client error:', err);
+      scheduleReconnect();
+    });
+
+    pgClient.on('end', () => {
+      if (!stopped) {
+        logger.warn('PostgreSQL LISTEN connection closed unexpectedly.');
+        scheduleReconnect();
+      }
+    });
+
+    try {
+      await pgClient.connect();
+      await pgClient.query('LISTEN guild_events_channel');
+      await pgClient.query('LISTEN marketplace_sales_channel');
+      logger.info('PostgreSQL LISTEN subscribed (guild_events_channel, marketplace_sales_channel).');
+    } catch (err) {
+      logger.error('Failed to connect PostgreSQL LISTEN client:', err);
+      await disconnect();
+      scheduleReconnect();
+    }
+  };
+
+  void connect();
 
   return async () => {
     stopped = true;
@@ -179,14 +199,7 @@ export function startSupabaseRealtime(client: PhoClient): () => Promise<void> {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    if (guildEventsChannel) {
-      await supabase.removeChannel(guildEventsChannel);
-      guildEventsChannel = null;
-    }
-    if (marketplaceChannel) {
-      await supabase.removeChannel(marketplaceChannel);
-      marketplaceChannel = null;
-    }
-    logger.info('Supabase Realtime unsubscribed.');
+    await disconnect();
+    logger.info('PostgreSQL LISTEN unsubscribed.');
   };
 }

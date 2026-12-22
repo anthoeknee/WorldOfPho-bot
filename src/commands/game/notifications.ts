@@ -1,5 +1,5 @@
 import { MessageFlags, SlashCommandBuilder } from 'discord.js';
-import { supabase } from '../../clients/supabase.js';
+import { pool } from '../../clients/db.js';
 import type { Command } from '../../types/command.js';
 import { PHO_COLORS, createPhoEmbed } from '../../utils/embeds.js';
 import { logger } from '../../utils/logger.js';
@@ -18,12 +18,14 @@ export const command: Command = {
 
     const nextState = !linked.notifications_enabled;
 
-    const { error } = await supabase
-      .from('discord_links')
-      .update({ notifications_enabled: nextState })
-      .eq('discord_user_id', interaction.user.id);
-
-    if (error) {
+    try {
+      await pool.query(
+        `UPDATE discord_links
+         SET notifications_enabled = $1
+         WHERE discord_user_id = $2`,
+        [nextState, interaction.user.id],
+      );
+    } catch (error) {
       logger.error('Failed to toggle notifications_enabled:', error);
       const embed = createPhoEmbed({
         title: 'Update Failed',

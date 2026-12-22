@@ -1,5 +1,5 @@
 import { ChannelType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
-import { supabase } from '../../clients/supabase.js';
+import { pool } from '../../clients/db.js';
 import { config } from '../../config.js';
 import type { Command } from '../../types/command.js';
 import { PHO_COLORS, createPhoEmbed } from '../../utils/embeds.js';
@@ -136,15 +136,17 @@ export const command: Command = {
         });
         return;
       }
-      const { error } = await supabase.from('discord_guild_channels').upsert({
-        discord_guild_id: interaction.guildId,
-        game_guild_id: gameGuildId,
-        discord_channel_id: channel.id,
-        configured_by: interaction.user.id,
-        updated_at: new Date().toISOString(),
-      });
-
-      if (error) {
+      try {
+        await pool.query(
+          `INSERT INTO discord_guild_channels (discord_guild_id, game_guild_id, discord_channel_id, configured_by, updated_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (discord_guild_id, game_guild_id)
+           DO UPDATE SET discord_channel_id = EXCLUDED.discord_channel_id,
+                         configured_by = EXCLUDED.configured_by,
+                         updated_at = EXCLUDED.updated_at`,
+          [interaction.guildId, gameGuildId, channel.id, interaction.user.id, new Date().toISOString()],
+        );
+      } catch (error) {
         logger.error('Failed to save discord_guild_channels:', error);
         await interaction.editReply({
           embeds: [
@@ -171,13 +173,13 @@ export const command: Command = {
     }
 
     if (sub === 'clear') {
-      const { error } = await supabase
-        .from('discord_guild_channels')
-        .delete()
-        .eq('discord_guild_id', interaction.guildId)
-        .eq('game_guild_id', gameGuildId);
-
-      if (error) {
+      try {
+        await pool.query(
+          `DELETE FROM discord_guild_channels
+           WHERE discord_guild_id = $1 AND game_guild_id = $2`,
+          [interaction.guildId, gameGuildId],
+        );
+      } catch (error) {
         logger.error('Failed to clear discord_guild_channels:', error);
         await interaction.editReply({
           embeds: [
@@ -204,12 +206,16 @@ export const command: Command = {
     }
 
     if (sub === 'list') {
-      const { data, error } = await supabase
-        .from('discord_guild_channels')
-        .select('game_guild_id, discord_channel_id')
-        .eq('discord_guild_id', interaction.guildId);
-
-      if (error) {
+      let data: { game_guild_id: string; discord_channel_id: string }[] = [];
+      try {
+        const res = await pool.query<{ game_guild_id: string; discord_channel_id: string }>(
+          `SELECT game_guild_id, discord_channel_id
+           FROM discord_guild_channels
+           WHERE discord_guild_id = $1`,
+          [interaction.guildId],
+        );
+        data = res.rows;
+      } catch (error) {
         logger.error('Failed to list discord_guild_channels:', error);
         await interaction.editReply({
           embeds: [
@@ -224,7 +230,7 @@ export const command: Command = {
       }
 
       const lines =
-        data && data.length > 0
+        data.length > 0
           ? data.map((row) => `• **${row.game_guild_id}** → <#${row.discord_channel_id}>`).join('\n')
           : 'No custom channels configured. Falling back to `ANNOUNCEMENTS_CHANNEL_ID`.';
 
